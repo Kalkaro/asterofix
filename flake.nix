@@ -83,7 +83,7 @@
         {
           default = platform.buildRustPackage {
             pname = "asterofix";
-            version = "0.2.1";
+            version = "0.2.2";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
