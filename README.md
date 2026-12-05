@@ -55,11 +55,12 @@ game. **Add game** takes an `.exe` directly.
 
 **Install** installs a game for you: choose the game's installer (a repack's `setup.exe`) and
 its online fix in the popup. A fix downloaded next to the installer's folder is filled in for
-you; it's optional. Both run silently through Proton, the game first and the fix after, into
-`~/Games/asterofix/<game>`. Inno Setup and NSIS installers work. If the game's installer
-fails, what it left there is removed, so you can just install again; the game's prefix (and
-any saves in it) stays. While it runs, the bottom of the window shows how much it has written,
-and **Cancel** stops it and cleans up the same way.
+you; it's optional. Asterofix runs Inno Setup and NSIS installers through Proton, the game
+first and the fix after, into `~/Games/asterofix/<game>`. Most installers run silently. The
+new FreeTP wizard opens with that folder prefilled. Click **Install** and then **Finish**
+in its window. If the game's installer fails, what it left there is removed so you can
+retry. The game's prefix and saves stay. While it runs, the bottom of the window shows
+how much it has written, and **Cancel** stops it and cleans up the same way.
 
 Click a game to open its page: Play, its folder and log, and its launch options (Proton, the
 `.exe`, arguments and the like). The launch options' **Name** renames the game; clear it to go

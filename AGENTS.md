@@ -125,8 +125,9 @@ nix-shell -p 'python3.withPackages (p: [p.fonttools p.uharfbuzz])' --run \
   the window (rune-kit's `Dialog`, `install_dialog` in view.rs) takes the game's installer and
   its online fix, each with Browse (Rune's file dialog picks one file at a time); choosing the
   installer fills in the fix downloaded beside it (`find_fix`), and the popup shows where the
-  game will go or why it can't. Install runs them silently
-  (Inno Setup `/VERYSILENT /DIR=`, NSIS `/S /D=`) through the same Proton launch as games, into
+  game will go or why it can't. Install usually runs them silently
+  (Inno Setup `/VERYSILENT /DIR=`, NSIS `/S /D=`). FreeTP's poster wizard uses its own
+  Install and Finish buttons with `/DIR=` prefilled. They use the same Proton launch as games, into
   `~/Games/asterofix/<name>` and the prefix the game will play in. The name comes from the
   installer's name or its folder's, minus versions, "by <repacker>" and fix words.
   `winebrowser.exe=d` stops installers opening their readme in a browser. Steps chain through

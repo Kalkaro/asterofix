@@ -115,16 +115,17 @@ pub const SCENES: &[Scene] = &[
     }),
     ("toast", |s| s.set_status(fill(s.t().launched, &[&"Pong", &"Proton 9.0"]))),
     ("language-menu", |s| s.open_select = Some("language")),
-    // A repack and its fix chosen, as they'd come from ~/Downloads.
+    // A FreeTP repack and its fix chosen, as they'd come from ~/Downloads.
     ("install", |s| {
         let downloads = s.paths.home.join("Downloads");
+        let exe = downloads.join("Pong v1.2 by Pioneer/Setup.exe");
         s.install_form = Some(super::InstallForm {
-            game: Some(downloads.join("Pong v1.2 by Someone/setup.exe")),
+            game: Some(exe.clone()),
             fix: Some(downloads.join("Pong-Multiplayer-Fix-Online.exe")),
             plan: Some(Ok(crate::install::Plan {
                 name: "Pong".into(),
                 dest: s.paths.home.join(crate::install::INSTALL_DIR).join("Pong"),
-                steps: Vec::new(),
+                steps: vec![crate::install::Step { exe, kind: crate::install::Kind::FreeTpWizard, is_fix: false }],
                 fresh: true,
             })),
         });
@@ -1333,7 +1334,13 @@ fn install_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         Err(e) => text(e.clone()).key("install-status").font(CAPTION).color(TEXT),
     });
-    let ready = matches!(form.plan, Some(Ok(_)));
+    let plan = form.plan.as_ref().and_then(|p| p.as_ref().ok());
+    let description =
+        if plan.is_some_and(|p| p.steps.iter().any(|step| step.kind == crate::install::Kind::FreeTpWizard)) {
+            t.install_freetp_description
+        } else {
+            t.install_description
+        };
     let body = col()
         .key("install-form")
         .w_full()
@@ -1368,7 +1375,7 @@ fn install_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     Button::new(t.install)
                         .icon(&DOWNLOAD)
                         .variant(ButtonVariant::Contrast)
-                        .disabled(!ready)
+                        .disabled(plan.is_none())
                         .on_press(App::confirm_install)
                         .build(k)
                         .key("install-confirm"),
@@ -1376,7 +1383,7 @@ fn install_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         );
     Dialog::new("install", t.install_title)
         .open(true)
-        .description(t.install_description)
+        .description(description)
         .width(520.0)
         .fit()
         .on_close(App::close_install)

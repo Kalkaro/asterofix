@@ -1,6 +1,6 @@
 //! Installing a game from its Windows installer (a repack's setup.exe) and then its online fix,
-//! silently, into `~/Games/asterofix`. Each installer runs through Proton like a game does, in
-//! the prefix the game will play in.
+//! into `~/Games/asterofix`. Each installer runs through Proton in the prefix the game will
+//! play in. Most run silently; FreeTP's poster wizard needs its own Install button.
 
 use crate::launch::{LaunchSpec, default_prefix, shell_quote};
 use crate::paths::Paths;
@@ -23,6 +23,10 @@ const GENERIC_STEMS: &[&str] = &["setup", "install", "installer", "autorun", "la
 /// loader, NSIS's right after its stub; a repack's data can be gigabytes after them.
 const SNIFF_BYTES: u64 = 4 << 20;
 
+const INNO_55_UNICODE: &[u8] = b"Inno Setup Setup Data (5.5.0) (u)";
+const FREE_TP_COMPANY: &[u8] = b"F\0r\0e\0e\0T\0P\0.\0O\0r\0g\0";
+const FREE_TP_POSTER: &[u8] = b"Poster SafeNextClick page=";
+
 /// How long a failed install's cleanup waits for the installer's last processes to go before
 /// it removes their folder anyway. Stop kills what's left of them after five seconds.
 const CLEANUP_WAIT: Duration = Duration::from_secs(10);
@@ -30,6 +34,7 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Inno,
+    FreeTpWizard,
     Nsis,
 }
 
@@ -88,7 +93,7 @@ pub fn plan(paths: &Paths, files: &[PathBuf]) -> Result<Plan, String> {
 }
 
 impl Plan {
-    /// The launch that runs step `i` silently. Its log is the game's, named for the step, so
+    /// The launch that runs step `i`. Its log is the game's, named for the step, so
     /// installing never overwrites the log of a launch.
     pub fn spec(&self, paths: &Paths, i: usize, proton: &Proton) -> LaunchSpec {
         let step = &self.steps[i];
@@ -103,7 +108,7 @@ impl Plan {
             // Installers open their readme or a website when they finish, even silently.
             overrides: "winebrowser.exe=d".into(),
             env: String::new(),
-            args: silent_args(step.kind, &self.dest).iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "),
+            args: installer_args(step.kind, &self.dest).iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "),
         }
     }
 
@@ -152,7 +157,7 @@ pub fn kind(exe: &Path) -> Result<Kind, String> {
         .map_err(|e| format!("{}: {e}", exe.display()))?;
     let has = |marker: &[u8]| head.windows(marker.len()).any(|w| w == marker);
     if has(b"Inno Setup Setup Data") {
-        Ok(Kind::Inno)
+        if has(FREE_TP_COMPANY) && has_freetp_wizard(&head) { Ok(Kind::FreeTpWizard) } else { Ok(Kind::Inno) }
     } else if has(b"NullsoftInst") {
         Ok(Kind::Nsis)
     } else {
@@ -160,18 +165,58 @@ pub fn kind(exe: &Path) -> Result<Kind, String> {
     }
 }
 
-/// The arguments that run an installer with no window and no questions, into `dest`.
-pub fn silent_args(kind: Kind, dest: &Path) -> Vec<String> {
+fn has_freetp_wizard(exe: &[u8]) -> bool {
+    // The setup version occurs in the loader too. Only the copy followed by a valid
+    // header block can contain the FreeTP script. Older FreeTP installers run silently.
+    exe.windows(INNO_55_UNICODE.len())
+        .enumerate()
+        .filter(|&(_, version)| version == INNO_55_UNICODE)
+        .filter_map(|(offset, _)| read_inno_header(exe.get(offset + 64..)?))
+        .any(|header| header.windows(FREE_TP_POSTER.len()).any(|w| w == FREE_TP_POSTER))
+}
+
+fn read_inno_header(block: &[u8]) -> Option<Vec<u8>> {
+    // Inno 5.5 stores a CRC32, the stored size and compression flag, then LZMA1
+    // split into 4096-byte chunks each preceded by a CRC32.
+    const CHUNK_SIZE: usize = 4096 + 4;
+    const HEADER_LIMIT: u32 = 1 << 20;
+    let crc = u32::from_le_bytes(block.get(..4)?.try_into().ok()?);
+    let size = u32::from_le_bytes(block.get(4..8)?.try_into().ok()?) as usize;
+    if *block.get(8)? != 1 || crc32fast::hash(block.get(4..9)?) != crc {
+        return None;
+    }
+    let chunks = block.get(9..)?.get(..size)?.chunks(CHUNK_SIZE);
+    let mut compressed = Vec::with_capacity(size);
+    for chunk in chunks {
+        let crc = u32::from_le_bytes(chunk.get(..4)?.try_into().ok()?);
+        let data = chunk.get(4..)?;
+        if crc32fast::hash(data) != crc {
+            return None;
+        }
+        compressed.extend_from_slice(data);
+    }
+    let props = *compressed.first()?;
+    // Back references in the first MiB never need a dictionary larger than a MiB.
+    let dict = u32::from_le_bytes(compressed.get(1..5)?.try_into().ok()?).min(HEADER_LIMIT);
+    let reader = lzma_rust2::LzmaReader::new_with_props(compressed.get(5..)?, u64::MAX, props, dict, None).ok()?;
+    let mut header = Vec::new();
+    reader.take(u64::from(HEADER_LIMIT)).read_to_end(&mut header).ok()?;
+    Some(header)
+}
+
+/// The arguments that direct the installer to `dest`. The FreeTP poster wizard
+/// rejects Inno's simulated Next click on the Ready page in silent mode.
+fn installer_args(kind: Kind, dest: &Path) -> Vec<String> {
     let dir = windows_path(dest);
     match kind {
-        Kind::Inno => vec![
-            "/VERYSILENT".into(),
-            "/SUPPRESSMSGBOXES".into(),
-            "/NORESTART".into(),
-            "/SP-".into(),
-            "/NOICONS".into(),
-            format!("/DIR={dir}"),
-        ],
+        Kind::Inno | Kind::FreeTpWizard => {
+            let mut args = Vec::new();
+            if kind == Kind::Inno {
+                args.extend(["/VERYSILENT".into(), "/SUPPRESSMSGBOXES".into()]);
+            }
+            args.extend(["/NORESTART".into(), "/SP-".into(), "/NOICONS".into(), format!("/DIR={dir}")]);
+            args
+        }
         // NSIS takes the rest of the line as the folder, unquoted, so /D comes last.
         Kind::Nsis => vec!["/S".into(), format!("/D={dir}")],
     }
@@ -308,11 +353,12 @@ pub fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{tempdir, write};
+    use crate::testutil::{freetp_installer, tempdir, write};
 
     fn installer(dir: &Path, name: &str, kind: Kind) -> PathBuf {
         match kind {
             Kind::Inno => crate::testutil::inno_installer(&dir.join(name)),
+            Kind::FreeTpWizard => freetp_installer(&dir.join(name), true),
             Kind::Nsis => {
                 write(&dir.join(name), b"MZ\0\0\xef\xbe\xad\xdeNullsoftInst");
                 dir.join(name)
@@ -376,6 +422,23 @@ mod tests {
         write(&dir.path().join("game.exe"), "MZ just a game");
         let err = kind(&dir.path().join("game.exe")).unwrap_err();
         assert!(err.contains("game.exe"), "{err}");
+    }
+
+    #[test]
+    fn freetp_poster_setup_opens_its_wizard_with_the_destination_prefilled() {
+        let home = tempdir();
+        let paths = Paths::under(home.path());
+        let setup = home.path().join("Downloads/A B v1 by Pioneer/Setup.exe");
+        freetp_installer(&setup, false);
+        assert_eq!(kind(&setup), Ok(Kind::Inno), "FreeTP branding alone keeps the silent mode");
+        freetp_installer(&setup, true);
+
+        let plan = plan(&paths, std::slice::from_ref(&setup)).unwrap();
+        assert_eq!(plan.dest, home.path().join("Games/asterofix/A B"));
+        let proton = Proton { name: "GE".into(), dir: "/p".into(), runtime: None };
+        let spec = plan.spec(&paths, 0, &proton);
+        let dir = format!("/DIR=Z:{}", plan.dest.to_string_lossy().replace('/', "\\"));
+        assert_eq!(crate::launch::split_shell(&spec.args).unwrap(), ["/NORESTART", "/SP-", "/NOICONS", dir.as_str()]);
     }
 
     #[test]
@@ -494,7 +557,7 @@ mod tests {
 
     #[test]
     fn nsis_takes_the_folder_last_and_unquoted() {
-        let args = silent_args(Kind::Nsis, Path::new("/home/me/Games/asterofix/A B"));
+        let args = installer_args(Kind::Nsis, Path::new("/home/me/Games/asterofix/A B"));
         assert_eq!(args, ["/S", r"/D=Z:\home\me\Games\asterofix\A B"]);
     }
 

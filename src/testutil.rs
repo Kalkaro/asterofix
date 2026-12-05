@@ -52,6 +52,24 @@ pub fn inno_installer(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// A FreeTP installer header. The old loader has the brand and version but no poster script.
+pub fn freetp_installer(path: &Path, with_wizard: bool) -> PathBuf {
+    let version = b"Inno Setup Setup Data (5.5.0) (u)";
+    let mut exe = b"MZ\0\0F\0r\0e\0e\0T\0P\0.\0O\0r\0g\0".to_vec();
+    exe.extend_from_slice(version);
+    exe.resize(exe.len() + (64 - version.len()) + 32, 0);
+    if with_wizard {
+        exe.extend_from_slice(version);
+        exe.resize(exe.len() + (64 - version.len()), 0);
+        // An Inno block containing the LZMA-compressed text "test script: Poster SafeNextClick page=".
+        exe.extend_from_slice(b"\x1c\x4e\xd4\x67\x3b\x00\x00\x00\x01\x6d\x99\x0b\x4b\x5d\x00\x00\x80\x00\
+            \x00\x3a\x19\x4a\xce\x1c\xf7\x0d\x9c\x21\x7c\xfb\x0d\x70\x2a\xef\xb3\x60\x42\x7c\x26\x8b\
+            \xc3\x31\x4a\xf4\x2f\x10\x12\x8e\x15\x27\xd7\xae\x82\xdf\x5a\x39\x8b\x54\xdb\xe4\x8a\x07\x03\xff\xf6\xbc\xb0\x00");
+    }
+    write(path, exe);
+    path.to_path_buf()
+}
+
 /// A native Steam in `home` with Valve's Proton builds in `protons` (folder names, "Proton 9.0")
 /// and `default` (Steam's internal name, "proton_9") its default tool. Returns its root.
 pub fn fake_steam(home: &Path, protons: &[&str], default: &str) -> PathBuf {

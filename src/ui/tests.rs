@@ -2023,6 +2023,19 @@ fn install_runs_the_games_installer_then_its_fix() {
     assert!(ui.rt.state.installing.is_none());
 }
 
+#[test]
+fn install_popup_asks_the_user_to_finish_in_the_freetp_window() {
+    let mut ui = Ui::new(&[]);
+    let setup = crate::testutil::freetp_installer(&ui.home.path().join("Downloads/Pong v1/Setup.exe"), true);
+    ui.click("empty-install");
+    ui.rt.update(move |s, _| s.choose_installer(setup));
+    ui.settle();
+    assert_eq!(ui.text("install-status"), "Installs to ~/Games/asterofix/Pong");
+    assert!(
+        ui.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Finish in the FreeTP installer window."))
+    );
+}
+
 /// What can't be installed says why in the popup, and Install stays off. Escape closes it,
 /// and typing while it's open doesn't start a search behind it.
 #[test]
