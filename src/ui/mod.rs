@@ -19,6 +19,7 @@ use crate::paths::Paths;
 use crate::prefixes::Prefix;
 use crate::scan::{Game, detect_game, file_name, game_from_exe, scan_libraries};
 use crate::steam::{self, Proton, Steam};
+use crate::watch::{DEBOUNCE, LibraryWatcher};
 use i18n::{Lang, Strings, fill};
 use rune::{AppSpec, FileDialogOptions, Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
 use std::cell::Cell;
@@ -71,6 +72,8 @@ pub struct App {
     inbox: Arc<Mutex<Inbox>>,
     /// The latest artwork fetch, joined by headless runs so snapshots show the art.
     art_job: Option<std::thread::JoinHandle<()>>,
+    /// Watches library folders and `config.json` for external changes.
+    watcher: LibraryWatcher,
 
     /// Sorted by display name.
     pub games: Vec<Game>,
@@ -79,6 +82,8 @@ pub struct App {
     pub search_open: bool,
     /// The game whose page is open, in place of the grid.
     pub selected: Option<PathBuf>,
+    /// The game page last closed, for mouse Forward navigation.
+    pub forward_page: Option<PathBuf>,
     /// The card the arrow keys are on, drawn as if the pointer were over it. Enter opens its
     /// page; a game whose page opened keeps it, so Escape comes back to where it was.
     pub cursor: Option<PathBuf>,
@@ -211,6 +216,10 @@ struct Inbox {
     uninstalls: Vec<(PathBuf, String, Result<(), String>)>,
     /// A newer release, from `check_for_update`.
     update: Option<crate::update::Release>,
+    /// Latest library scan from the filesystem watcher.
+    scanned: Option<Vec<Game>>,
+    /// `config.json` changed on disk outside the window.
+    config_changed: bool,
 }
 
 impl App {
@@ -220,6 +229,31 @@ impl App {
         let lang = Lang::from_code(&cfg.language).unwrap_or(system);
         let log = Arc::new(AppLog::open(&paths));
         log.line(format!("asterofix {VERSION} started"));
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
+        let inbox: Arc<Mutex<Inbox>> = Arc::default();
+        let watcher = {
+            let scan_inbox = inbox.clone();
+            let scan_waker = waker.clone();
+            let cfg_inbox = inbox.clone();
+            let cfg_waker = waker.clone();
+            LibraryWatcher::start(
+                paths.config_dir(),
+                cfg.libraries.clone(),
+                DEBOUNCE,
+                move |games| {
+                    lock(&scan_inbox).scanned = Some(games);
+                    if let Some(w) = lock(&scan_waker).as_ref() {
+                        w();
+                    }
+                },
+                move || {
+                    lock(&cfg_inbox).config_changed = true;
+                    if let Some(w) = lock(&cfg_waker).as_ref() {
+                        w();
+                    }
+                },
+            )
+        };
         let mut app = App {
             log,
             host: Host::default(),
@@ -229,13 +263,15 @@ impl App {
             art: ArtStore::new(&paths, None, endpoints),
             images: HashMap::new(),
             image_cache: None,
-            waker: Arc::default(),
-            inbox: Arc::default(),
+            waker,
+            inbox,
             art_job: None,
+            watcher,
             games: Vec::new(),
             search: TextEdit::default(),
             search_open: false,
             selected: None,
+            forward_page: None,
             cursor: None,
             grid_cols: Cell::new(1),
             opening_until: 0.0,
@@ -314,13 +350,21 @@ impl App {
     /// Picks up what other threads finished; true when anything visible changed.
     pub fn poll(&mut self, now: f64, _tx: &mut Tx) -> bool {
         self.now = now;
-        let Inbox { art, exits, installs, removed, sizes, uninstalls, update } =
+        let Inbox { art, exits, installs, removed, sizes, uninstalls, update, scanned, config_changed } =
             std::mem::take(&mut *lock(&self.inbox));
         let mut changed = !art.is_empty()
             || !exits.is_empty()
             || !installs.is_empty()
             || !removed.is_empty()
             || !uninstalls.is_empty();
+        if config_changed && self.reload_config() {
+            changed = true;
+        }
+        if let Some(games) = scanned
+            && self.apply_library_scan(games, false)
+        {
+            changed = true;
+        }
         for (id, size) in sizes {
             if self.measuring.is_some() && id == self.measure_id {
                 changed |= self.install_size != Some(size);
@@ -570,8 +614,13 @@ impl App {
     }
 
     pub fn rescan(&mut self) {
-        let mut games = scan_libraries(&self.cfg.libraries);
-        self.from_library = games.iter().map(|g| g.root.clone()).collect();
+        let games = scan_libraries(&self.cfg.libraries);
+        self.apply_library_scan(games, true);
+    }
+
+    /// Applies a fresh library scan, returning true when the game list changed (or `force`).
+    fn apply_library_scan(&mut self, mut games: Vec<Game>, force: bool) -> bool {
+        let from_library: HashSet<PathBuf> = games.iter().map(|g| g.root.clone()).collect();
         for exe in &self.cfg.manual_exes {
             if exe.is_file() {
                 let g = game_from_exe(exe);
@@ -580,28 +629,43 @@ impl App {
                 }
             }
         }
+        let mut keyed: Vec<(String, Game)> =
+            games.into_iter().map(|g| (self.display_name(&g).to_lowercase(), g)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let games: Vec<Game> = keyed.into_iter().map(|(_, g)| g).collect();
+
+        if !force && games == self.games && from_library == self.from_library {
+            return false;
+        }
+
+        self.from_library = from_library;
         self.games = games;
-        self.sort_games();
         let (libraries, manual) = (self.cfg.libraries.len(), self.cfg.manual_exes.len());
         self.log.line(format!("Library: {} games, from {libraries} folders and {manual} added .exe", self.games.len()));
-        if self.selected.as_ref().is_some_and(|root| self.game(root).is_none()) {
+        let selection_gone = self.selected.as_ref().is_some_and(|root| self.game(root).is_none());
+        if selection_gone {
             self.selected = None;
         }
-        self.load_form();
+        if force || selection_gone {
+            self.load_form();
+        }
 
         let ids: Vec<u32> = self.games.iter().map(|g| g.real_id).collect();
         let inbox = self.inbox.clone();
         let wake = self.wake();
-        self.art_job = self.art.load(&ids, move |id| {
+        if let Some(job) = self.art.load(&ids, move |id| {
             lock(&inbox).art.push(id);
             wake();
-        });
+        }) {
+            self.art_job = Some(job);
+        }
         // Art fetched by an earlier scan is already in the store.
         for id in ids {
             if has_art(id) && !self.images.contains_key(&id) {
                 self.show_art(id);
             }
         }
+        true
     }
 
     /// Turns a game's downloaded artwork into images the window can draw.
@@ -675,6 +739,7 @@ impl App {
     pub fn open_page(&mut self, root: &Path) {
         if self.selected.as_deref() != Some(root) {
             self.selected = Some(root.to_path_buf());
+            self.forward_page = None;
             self.cursor = Some(root.to_path_buf());
             self.open_select = None;
             self.load_form();
@@ -683,9 +748,43 @@ impl App {
     }
 
     pub fn close_page(&mut self) {
-        self.selected = None;
+        if let Some(root) = self.selected.take() {
+            self.forward_page = Some(root);
+        }
         self.open_select = None;
         self.opening_until = 0.0;
+    }
+
+    /// Mouse Back (button 4): closes an open menu/popup, or returns from a game's page.
+    pub fn go_back(&mut self) {
+        if self.install_form.is_some() {
+            self.close_install();
+        } else if self.uninstall_confirm.is_some() {
+            self.uninstall_confirm = None;
+        } else if self.folders_open {
+            self.folders_open = false;
+        } else if self.open_select.is_some() {
+            self.open_select = None;
+        } else if self.selected.is_some() {
+            self.close_page();
+        }
+    }
+
+    /// Mouse Forward (button 5): reopens the last closed game page when on the library grid.
+    pub fn go_forward(&mut self) {
+        if self.install_form.is_some()
+            || self.uninstall_confirm.is_some()
+            || self.folders_open
+            || self.open_select.is_some()
+            || self.selected.is_some()
+        {
+            return;
+        }
+        if let Some(root) = self.forward_page.take()
+            && self.game(&root).is_some()
+        {
+            self.open_page(&root);
+        }
     }
 
     /// Opens the menu `key`, or closes it if it's open. Opening lands whatever is still moving:
@@ -862,6 +961,7 @@ impl App {
     /// Rescans if config.json brought folders other than `before` (libraries, added .exes).
     fn took_in(&mut self, before: (Vec<PathBuf>, Vec<PathBuf>)) {
         if (&self.cfg.libraries, &self.cfg.manual_exes) != (&before.0, &before.1) {
+            self.watcher.set_libraries(&self.cfg.libraries);
             self.rescan();
         }
     }
@@ -1057,6 +1157,7 @@ impl App {
         }
         self.log.line(format!("Removed the library {}", dir.display()));
         self.save();
+        self.watcher.set_libraries(&self.cfg.libraries);
         self.rescan();
         let shown = match dir.strip_prefix(&self.paths.home) {
             Ok(rel) => format!("~/{}", rel.to_string_lossy()),
@@ -1068,6 +1169,7 @@ impl App {
     pub fn add_library(&mut self, dir: PathBuf) {
         if self.cfg.add_library(dir) {
             self.save();
+            self.watcher.set_libraries(&self.cfg.libraries);
         }
         self.rescan();
     }

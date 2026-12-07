@@ -9,8 +9,8 @@ use crate::background::chunked;
 use crate::launch::LaunchSpec;
 use crate::scan::Game;
 use rune::{
-    Align, Color, Cursor, Curve, Cx, Easing, El, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col,
-    el, icon, row, text,
+    Align, Color, Cursor, Curve, Cx, Easing, El, PointerButton, ScrollSpec, Side, Spring, SpringPair, SurfaceFit,
+    Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Select, SelectAppearance, TextInput,
@@ -222,7 +222,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .children(s.search_open.then(|| search_bar(s, &k, size[0])))
         .children(progress)
         .children(s.toast.as_ref().map(|t| toast(&t.text, t.seq, size[0], toast_bottom)));
-    rune_kit::root(app, layer).on_window_focus(|s: &mut App, focused, tx: &mut Tx| {
+    rune_kit::root(app, layer)
+        .pointer_buttons([PointerButton::Back, PointerButton::Forward])
+        .on_press_tx(|s: &mut App, tx: &mut Tx| match tx.button() {
+            PointerButton::Back => s.go_back(),
+            PointerButton::Forward => s.go_forward(),
+            _ => {}
+        })
+        .on_window_focus(|s: &mut App, focused, tx: &mut Tx| {
         // No point animating behind other windows; the clock picks up where it stopped.
         s.background.set_paused(!focused);
         // Back from a terminal where `--install` ran: its game shows up.

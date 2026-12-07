@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::launch::{LaunchSpec, OnExit};
 use crate::paths::Paths;
 use crate::testutil::{TempDir, add_custom_proton, add_game, fake_steam, inno_installer, set_default_proton, tempdir};
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, PointerButton, Runtime};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2344,4 +2344,74 @@ fn page_hero_fades_out_under_the_header() {
     ui.rt.update(move |s, _| s.open_page(&root));
     ui.settle();
     assert!(opacity(&ui) > 0.99);
+}
+
+#[test]
+fn mouse_back_and_forward_navigate_between_grid_and_page() {
+    let mut ui = Ui::new(&[("Alpha", 100), ("Beta", 200)]);
+    let alpha = ui.game("Alpha");
+    let beta = ui.game("Beta");
+
+    let click_side = |ui: &mut Ui, button: PointerButton| {
+        ui.rt.button_down(200.0, 200.0, button);
+        ui.rt.button_up(200.0, 200.0, button);
+        ui.settle();
+    };
+
+    // Open Alpha's page.
+    ui.click(&card_key(&alpha));
+    ui.settle();
+    assert_eq!(ui.rt.state.selected.as_ref(), Some(&alpha));
+
+    // Mouse Back closes an open dropdown before leaving the page.
+    ui.rt.update(|s, tx| s.toggle_select("proton", tx));
+    ui.settle();
+    assert_eq!(ui.rt.state.open_select, Some("proton"));
+    click_side(&mut ui, PointerButton::Back);
+    assert_eq!(ui.rt.state.open_select, None);
+    assert_eq!(ui.rt.state.selected.as_ref(), Some(&alpha));
+
+    // Mouse Back returns to the library grid; Mouse Forward reopens Alpha.
+    click_side(&mut ui, PointerButton::Back);
+    assert_eq!(ui.rt.state.selected, None);
+    click_side(&mut ui, PointerButton::Forward);
+    assert_eq!(ui.rt.state.selected.as_ref(), Some(&alpha));
+
+    // Opening another game clears Forward history after returning to the grid.
+    click_side(&mut ui, PointerButton::Back);
+    ui.click(&card_key(&beta));
+    ui.settle();
+    assert_eq!(ui.rt.state.selected.as_ref(), Some(&beta));
+    click_side(&mut ui, PointerButton::Back);
+    assert_eq!(ui.rt.state.selected, None);
+    click_side(&mut ui, PointerButton::Forward);
+    assert_eq!(ui.rt.state.selected.as_ref(), Some(&beta));
+}
+
+#[test]
+fn library_watcher_updates_games_when_folder_added_or_removed() {
+    let mut ui = Ui::new(&[("Alpha", 100)]);
+    assert_eq!(ui.rt.state.games.len(), 1);
+    let lib = ui.home.path().join("Games");
+
+    // Wait briefly for the watcher thread's initial inotify watch to be installed.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    add_game(&lib, "Beta", 200);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while ui.rt.state.games.len() != 2 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for added game");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ui.rt.frame(1.0 / 60.0);
+    }
+    ui.settle();
+    assert!(ui.find(&card_key(&ui.game("Beta"))).is_some(), "new game's card appears");
+
+    std::fs::remove_dir_all(ui.game("Beta")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while ui.rt.state.games.len() != 1 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for removed game");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ui.rt.frame(1.0 / 60.0);
+    }
 }

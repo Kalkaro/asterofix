@@ -21,6 +21,7 @@ mod ui;
 mod uninstall;
 mod update;
 mod vdf;
+mod watch;
 
 use std::path::{Path, PathBuf};
 
